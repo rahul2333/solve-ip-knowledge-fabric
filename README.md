@@ -285,6 +285,3 @@ python -m unittest discover -s tests -v
 
 The local suite requires no PostgreSQL, S3 credentials, or external services. Live infrastructure validation should be performed in a staging AWS account before production rollout.
 
-## GitHub handoff
-
-The project is intentionally not pushed to GitHub. Provide the target repository URL or `owner/repository` and the desired branch when you are ready for the push workflow.

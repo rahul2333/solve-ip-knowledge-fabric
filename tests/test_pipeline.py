@@ -91,3 +91,29 @@ class PipelineTests(unittest.TestCase):
         event = S3FileEvent("bucket", "folder/file.jsonl", "v1", '"etag"')
         self.assertEqual(event.stream, "s3://bucket/folder/file.jsonl")
         self.assertEqual(event.fingerprint, "v1")
+
+    def test_quarantine_is_not_duplicated_after_checkpoint_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            source = tmp_path / "records.jsonl"
+            source.write_text('{"external_id": "bad"}\n', encoding="utf-8")
+
+            class CrashBeforeCheckpoint(Catalog):
+                def save_checkpoint(self, stream, line_number):
+                    raise SystemExit("simulated crash")
+
+            crashed = CrashBeforeCheckpoint(tmp_path / "catalog.sqlite")
+            with self.assertRaises(SystemExit):
+                ingest_jsonl(crashed, source)
+            crashed.close()
+
+            resumed = Catalog(tmp_path / "catalog.sqlite")
+            with resumed.connection:
+                resumed.connection.execute(
+                    "UPDATE ingestion_files SET lease_until=?", ("2000-01-01T00:00:00+00:00",)
+                )
+            result = ingest_jsonl(resumed, source)
+            count = resumed.connection.execute("SELECT COUNT(*) FROM dead_letters").fetchone()[0]
+            self.assertEqual(result["status"], "SUCCEEDED")
+            self.assertEqual(count, 1)
+            resumed.close()

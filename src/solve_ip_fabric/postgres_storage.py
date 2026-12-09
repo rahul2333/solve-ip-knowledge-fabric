@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS relations (
 CREATE TABLE IF NOT EXISTS checkpoints (stream TEXT PRIMARY KEY, line_number BIGINT NOT NULL, updated_at TIMESTAMPTZ NOT NULL);
 CREATE TABLE IF NOT EXISTS dead_letters (
   id BIGSERIAL PRIMARY KEY, stream TEXT NOT NULL, line_number BIGINT NOT NULL,
-  raw_payload TEXT NOT NULL, error TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL
+  file_fingerprint TEXT NOT NULL DEFAULT '', raw_payload TEXT NOT NULL,
+  error TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ingestion_files (
   id BIGSERIAL PRIMARY KEY, stream TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -53,6 +54,16 @@ class PostgresCatalog:
             raise RuntimeError("Install production dependencies with: pip install -r requirements-prod.txt") from exc
         self.connection = psycopg.connect(database_url, autocommit=False)
         self.connection.execute(POSTGRES_SCHEMA)
+        self.connection.execute("ALTER TABLE dead_letters ADD COLUMN IF NOT EXISTS file_fingerprint TEXT NOT NULL DEFAULT ''")
+        self.connection.execute(
+            """DELETE FROM dead_letters a USING dead_letters b
+            WHERE a.id > b.id AND a.stream=b.stream AND a.file_fingerprint=b.file_fingerprint
+              AND a.line_number=b.line_number AND a.raw_payload=b.raw_payload"""
+        )
+        self.connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_dead_letters_input "
+            "ON dead_letters(stream, file_fingerprint, line_number, raw_payload)"
+        )
         self.connection.commit()
 
     def close(self) -> None:
@@ -92,11 +103,14 @@ class PostgresCatalog:
             )
         return True
 
-    def record_dead_letter(self, stream: str, line_number: int, raw: str, error: str) -> None:
+    def record_dead_letter(self, stream: str, line_number: int, raw: str, error: str,
+                           file_fingerprint: str = "") -> None:
         with self.connection.transaction():
             self.connection.execute(
-                "INSERT INTO dead_letters(stream,line_number,raw_payload,error,created_at) VALUES(%s,%s,%s,%s,%s)",
-                (stream, line_number, raw[:1_000_000], error[:2_000], utc_now()),
+                """INSERT INTO dead_letters(stream,line_number,file_fingerprint,raw_payload,error,created_at)
+                VALUES(%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (stream, file_fingerprint, line_number) DO NOTHING""",
+                (stream, line_number, file_fingerprint, raw[:1_000_000], error[:2_000], utc_now()),
             )
 
     def checkpoint(self, stream: str) -> int:

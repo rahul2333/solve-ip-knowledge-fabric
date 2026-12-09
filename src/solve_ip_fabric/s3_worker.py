@@ -84,7 +84,7 @@ def process_s3_jsonl(catalog: Any, event: S3FileEvent, lease_seconds: int = 900)
                 catalog.upsert(Document.from_payload(json.loads(raw)))
             except (ValueError, json.JSONDecodeError, TypeError) as exc:
                 invalid += 1
-                catalog.record_dead_letter(event.stream, processed + 1, raw, str(exc))
+                catalog.record_dead_letter(event.stream, processed + 1, raw, str(exc), event.fingerprint)
             processed += 1
             offset = next_offset
             catalog.progress_file(event.stream, event.fingerprint, offset, 1)

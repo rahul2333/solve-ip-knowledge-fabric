@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 CREATE TABLE IF NOT EXISTS dead_letters (
   id INTEGER PRIMARY KEY,
   stream TEXT NOT NULL,
+  file_fingerprint TEXT NOT NULL DEFAULT '',
   line_number INTEGER NOT NULL,
   raw_payload TEXT NOT NULL,
   error TEXT NOT NULL,
@@ -78,6 +79,16 @@ class Catalog:
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA busy_timeout=5000")
         self.connection.executescript(SCHEMA)
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(dead_letters)")}
+        if "file_fingerprint" not in columns:
+            with self.connection:
+                self.connection.execute("ALTER TABLE dead_letters ADD COLUMN file_fingerprint TEXT NOT NULL DEFAULT ''")
+        with self.connection:
+            self.connection.execute("DROP INDEX IF EXISTS uq_dead_letters_input")
+            self.connection.execute(
+                "CREATE UNIQUE INDEX uq_dead_letters_input "
+                "ON dead_letters(stream, file_fingerprint, line_number, raw_payload)"
+            )
 
     def close(self) -> None:
         self.connection.close()
@@ -118,11 +129,14 @@ class Catalog:
             )
         return True
 
-    def record_dead_letter(self, stream: str, line_number: int, raw: str, error: str) -> None:
+    def record_dead_letter(self, stream: str, line_number: int, raw: str, error: str,
+                           file_fingerprint: str = "") -> None:
         with self.connection:
             self.connection.execute(
-                "INSERT INTO dead_letters(stream,line_number,raw_payload,error,created_at) VALUES(?,?,?,?,?)",
-                (stream, line_number, raw[:1_000_000], error[:2_000], utc_now()),
+                """INSERT OR IGNORE INTO dead_letters
+                (stream,file_fingerprint,line_number,raw_payload,error,created_at)
+                VALUES(?,?,?,?,?,?)""",
+                (stream, file_fingerprint, line_number, raw[:1_000_000], error[:2_000], utc_now()),
             )
 
     def checkpoint(self, stream: str) -> int:

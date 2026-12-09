@@ -110,6 +110,8 @@ RECEIVED → acquire lease → PROCESSING → end of file → SUCCEEDED
 
 Document writes are idempotent using `source`, `external_id`, `version`, and content hashes. If a worker fails after writing a record but before saving its checkpoint, replaying that record is safe.
 
+Dead-letter writes are also replay-safe. Each quarantined input is keyed by its stream, immutable file fingerprint, line number, and raw payload. A crash after quarantine but before checkpointing therefore does not inflate the distinct rejected-record count on retry. Attempt-level audit logging can be added separately if every retry event must be retained.
+
 ## S3 and event-driven ingestion
 
 ```mermaid

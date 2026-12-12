@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -10,6 +12,7 @@ from .storage import Catalog
 
 
 def make_handler(catalog: Catalog):
+    catalog_lock = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
         def _json(self, status: int, payload: object) -> None:
             data = json.dumps(payload, default=str).encode()
@@ -24,16 +27,38 @@ def make_handler(catalog: Catalog):
             if parsed.path == "/healthz":
                 self._json(HTTPStatus.OK, {"status": "ok"})
             elif parsed.path == "/readyz":
-                self._json(HTTPStatus.OK, {"status": "ready", "stats": catalog.stats()})
+                try:
+                    with catalog_lock:
+                        stats = catalog.stats()
+                except Exception:
+                    logging.getLogger(__name__).warning("Catalog readiness check failed")
+                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"status": "unavailable"})
+                else:
+                    self._json(HTTPStatus.OK, {"status": "ready", "stats": stats})
             elif parsed.path == "/search":
-                params = parse_qs(parsed.query)
+                params = parse_qs(parsed.query, keep_blank_values=True)
                 query = params.get("q", [""])[0].strip()
                 if not query:
                     self._json(HTTPStatus.BAD_REQUEST, {"error": "q is required"})
                     return
-                limit = int(params.get("limit", [10])[0])
+                raw_limit = params.get("limit", ["10"])[0]
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "limit must be an integer between 1 and 100"})
+                    return
+                if not 1 <= limit <= 100:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": "limit must be an integer between 1 and 100"})
+                    return
                 source = params.get("source", [None])[0]
-                self._json(HTTPStatus.OK, {"query": query, "results": hybrid_search(catalog, query, limit, source)})
+                try:
+                    with catalog_lock:
+                        results = hybrid_search(catalog, query, limit, source)
+                except Exception:
+                    logging.getLogger(__name__).warning("Catalog search failed")
+                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "search unavailable"})
+                else:
+                    self._json(HTTPStatus.OK, {"query": query, "results": results})
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 

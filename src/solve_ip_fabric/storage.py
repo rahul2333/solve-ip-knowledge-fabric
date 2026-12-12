@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS ingestion_files (
   completed_at TEXT,
   UNIQUE(stream, fingerprint)
 );
+CREATE TABLE IF NOT EXISTS catalog_migrations (name TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS idx_documents_source_date ON documents(source, published_at);
 CREATE INDEX IF NOT EXISTS idx_documents_type ON documents(record_type);
 CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(to_external_id);
@@ -75,20 +77,32 @@ class Catalog:
     def __init__(self, path: str | Path):
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(self.path)
+        self.connection = sqlite3.connect(self.path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA busy_timeout=5000")
         self.connection.executescript(SCHEMA)
         columns = {row[1] for row in self.connection.execute("PRAGMA table_info(dead_letters)")}
-        if "file_fingerprint" not in columns:
+        try:
             with self.connection:
-                self.connection.execute("ALTER TABLE dead_letters ADD COLUMN file_fingerprint TEXT NOT NULL DEFAULT ''")
-        with self.connection:
-            self.connection.execute("DROP INDEX IF EXISTS uq_dead_letters_input")
-            self.connection.execute(
-                "CREATE UNIQUE INDEX uq_dead_letters_input "
-                "ON dead_letters(stream, file_fingerprint, line_number, raw_payload)"
-            )
+                self.connection.execute("BEGIN IMMEDIATE")
+                if "file_fingerprint" not in columns:
+                    self.connection.execute("ALTER TABLE dead_letters ADD COLUMN file_fingerprint TEXT NOT NULL DEFAULT ''")
+                self.connection.execute("DROP INDEX IF EXISTS uq_dead_letters_input")
+                self.connection.execute("DROP INDEX IF EXISTS uq_dead_letters_identified")
+                self.connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_dead_letters_identified "
+                    "ON dead_letters(stream, file_fingerprint, line_number, raw_payload) "
+                    "WHERE file_fingerprint <> ''"
+                )
+                changed = self.connection.execute(
+                    "INSERT OR IGNORE INTO catalog_migrations(name) VALUES(?)",
+                    ("fts-rebuild-20261212",),
+                )
+                if changed.rowcount:
+                    self.connection.execute("INSERT INTO documents_fts(documents_fts) VALUES('rebuild')")
+        except Exception:
+            self.connection.close()
+            raise
 
     def close(self) -> None:
         self.connection.close()
@@ -97,13 +111,24 @@ class Catalog:
         encoded = json.dumps(document.metadata, sort_keys=True, separators=(",", ":"))
         content_hash = hashlib.sha256(f"{document.title}\n{document.body}".encode()).hexdigest()
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             current = self.connection.execute(
-                "SELECT id, content_hash FROM documents WHERE source=? AND external_id=? AND version IS ?",
+                "SELECT * FROM documents WHERE source=? AND external_id=? AND version IS ?",
                 (document.source, document.external_id, document.version),
             ).fetchone()
-            if current and current["content_hash"] == content_hash:
-                return False
+            attributes = ("record_type", "title", "body", "published_at", "language", "metadata_json")
+            values = (document.record_type, document.title, document.body, document.published_at,
+                      document.language, encoded)
             if current:
+                existing_relations = {row[0] for row in self.connection.execute(
+                    "SELECT to_external_id FROM relations WHERE from_id=? AND relation_type='related'", (current["id"],)
+                )}
+                if tuple(current[key] for key in attributes) == values and existing_relations == set(document.related_ids):
+                    return False
+                self.connection.execute(
+                    "INSERT INTO documents_fts(documents_fts,rowid,title,body) VALUES('delete',?,?,?)",
+                    (current["id"], current["title"], current["body"]),
+                )
                 self.connection.execute(
                     """UPDATE documents SET record_type=?, title=?, body=?, published_at=?, language=?,
                     metadata_json=?, content_hash=?, ingested_at=? WHERE id=?""",
@@ -111,7 +136,6 @@ class Catalog:
                      document.language, encoded, content_hash, utc_now(), current["id"]),
                 )
                 doc_id = current["id"]
-                self.connection.execute("DELETE FROM documents_fts WHERE rowid=?", (doc_id,))
             else:
                 cursor = self.connection.execute(
                     """INSERT INTO documents(external_id,source,record_type,title,body,published_at,version,
@@ -122,7 +146,7 @@ class Catalog:
                 doc_id = cursor.lastrowid
             self.connection.execute("INSERT INTO documents_fts(rowid,title,body) VALUES(?,?,?)",
                                     (doc_id, document.title, document.body))
-            self.connection.execute("DELETE FROM relations WHERE from_id=?", (doc_id,))
+            self.connection.execute("DELETE FROM relations WHERE from_id=? AND relation_type='related'", (doc_id,))
             self.connection.executemany(
                 "INSERT OR IGNORE INTO relations(from_id,to_external_id,relation_type) VALUES(?,?,?)",
                 ((doc_id, related_id, "related") for related_id in document.related_ids),
@@ -133,9 +157,11 @@ class Catalog:
                            file_fingerprint: str = "") -> None:
         with self.connection:
             self.connection.execute(
-                """INSERT OR IGNORE INTO dead_letters
+                """INSERT INTO dead_letters
                 (stream,file_fingerprint,line_number,raw_payload,error,created_at)
-                VALUES(?,?,?,?,?,?)""",
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(stream,file_fingerprint,line_number,raw_payload)
+                WHERE file_fingerprint <> '' DO NOTHING""",
                 (stream, file_fingerprint, line_number, raw[:1_000_000], error[:2_000], utc_now()),
             )
 
@@ -152,9 +178,12 @@ class Catalog:
             )
 
     def search_lexical(self, query: str, limit: int, source: str | None = None) -> list[dict[str, Any]]:
+        terms = re.findall(r"[^\W_]+", query)
+        if not terms:
+            return []
         sql = """SELECT d.*, bm25(documents_fts) AS score FROM documents_fts
         JOIN documents d ON d.id=documents_fts.rowid WHERE documents_fts MATCH ?"""
-        params: list[Any] = [query]
+        params: list[Any] = [" OR ".join(f'"{term}"' for term in terms)]
         if source:
             sql += " AND d.source=?"
             params.append(source)
@@ -193,6 +222,7 @@ class Catalog:
         now = datetime.datetime.now(datetime.timezone.utc)
         lease_until = now + datetime.timedelta(seconds=lease_seconds)
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             row = self.connection.execute(
                 "SELECT * FROM ingestion_files WHERE stream=? AND fingerprint=?", (stream, fingerprint)
             ).fetchone()

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict
 from typing import Any
 
 from .storage import Catalog
@@ -34,9 +33,13 @@ def hybrid_search(catalog: Catalog, query: str, limit: int = 10, source: str | N
     except Exception:
         lexical = []
     lexical_rank = {row["id"]: rank for rank, row in enumerate(lexical, start=1)}
-    vector_rows = [row for row in catalog.all_documents(source)]
     q_tokens = _tokens(query)
-    vector_ranked = sorted(vector_rows, key=lambda row: _similarity(q_tokens, row["title"] + " " + row["body"]), reverse=True)
+    vector_rows = [row for row in catalog.all_documents(source)]
+    vector_ranked = sorted(
+        ((row, _similarity(q_tokens, row["title"] + " " + row["body"])) for row in vector_rows),
+        key=lambda item: item[1], reverse=True,
+    )
+    vector_ranked = [row for row, score in vector_ranked if score > 0]
     vector_rank = {row["id"]: rank for rank, row in enumerate(vector_ranked[:limit * 4], start=1)}
     by_id = {row["id"]: row for row in lexical + vector_ranked[:limit * 4]}
     fused = []

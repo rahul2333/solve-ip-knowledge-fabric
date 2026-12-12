@@ -24,6 +24,8 @@ class Document:
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "Document":
+        if not isinstance(payload, dict):
+            raise ValueError("record must be a JSON object")
         required = ("external_id", "source", "record_type", "title", "body")
         missing = [name for name in required if not isinstance(payload.get(name), str) or not payload[name].strip()]
         if missing:
@@ -34,6 +36,10 @@ class Document:
         metadata = payload.get("metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError("metadata must be an object")
+        for name in ("published_at", "version", "language"):
+            value = payload.get(name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{name} must be a string or null")
         return cls(
             external_id=payload["external_id"].strip(),
             source=payload["source"].strip(),

@@ -52,55 +52,73 @@ class PostgresCatalog:
             import psycopg
         except ImportError as exc:
             raise RuntimeError("Install production dependencies with: pip install -r requirements-prod.txt") from exc
-        self.connection = psycopg.connect(database_url, autocommit=False)
-        self.connection.execute(POSTGRES_SCHEMA)
-        self.connection.execute("ALTER TABLE dead_letters ADD COLUMN IF NOT EXISTS file_fingerprint TEXT NOT NULL DEFAULT ''")
-        self.connection.execute(
-            """DELETE FROM dead_letters a USING dead_letters b
-            WHERE a.id > b.id AND a.stream=b.stream AND a.file_fingerprint=b.file_fingerprint
-              AND a.line_number=b.line_number AND a.raw_payload=b.raw_payload"""
-        )
-        self.connection.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_dead_letters_input "
-            "ON dead_letters(stream, file_fingerprint, line_number, raw_payload)"
-        )
-        self.connection.commit()
+        self.connection = psycopg.connect(database_url, autocommit=True)
+        try:
+            with self.connection.transaction():
+                self.connection.execute("SELECT pg_advisory_xact_lock(808060120)")
+                self.connection.execute(POSTGRES_SCHEMA)
+                self.connection.execute("ALTER TABLE dead_letters ADD COLUMN IF NOT EXISTS file_fingerprint TEXT NOT NULL DEFAULT ''")
+                self.connection.execute("DROP INDEX IF EXISTS uq_dead_letters_input")
+                self.connection.execute("DROP INDEX IF EXISTS uq_dead_letters_identified")
+                self.connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_dead_letters_identified "
+                    "ON dead_letters(stream, file_fingerprint, line_number, md5(raw_payload)) "
+                    "WHERE file_fingerprint <> ''"
+                )
+        except Exception:
+            self.connection.close()
+            raise
 
     def close(self) -> None:
         self.connection.close()
 
     def upsert(self, document: Document) -> bool:
+        from psycopg.types.json import Jsonb
         encoded = json.dumps(document.metadata, sort_keys=True, separators=(",", ":"))
         content_hash = hashlib.sha256(f"{document.title}\n{document.body}".encode()).hexdigest()
+        identity = (document.source, document.external_id, document.version)
+        attributes = (document.record_type, document.title, document.body, document.published_at,
+                      document.language, document.metadata)
+        encoded_values = (*attributes[:-1], Jsonb(document.metadata))
         with self.connection.transaction():
+            self.connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (json.dumps(identity),),
+            )
             row = self.connection.execute(
-                """SELECT id, content_hash FROM documents
-                WHERE source=%s AND external_id=%s AND version IS NOT DISTINCT FROM %s""",
-                (document.source, document.external_id, document.version),
+                """SELECT id,record_type,title,body,published_at,language,metadata_json FROM documents
+                WHERE source=%s AND external_id=%s AND version IS NOT DISTINCT FROM %s""", identity,
             ).fetchone()
-            if row and row[1] == content_hash:
-                return False
+            existing_relations = set()
+            if row:
+                existing_relations = {
+                    value[0] for value in self.connection.execute(
+                        "SELECT to_external_id FROM relations WHERE from_id=%s", (row[0],)
+                    ).fetchall()
+                }
+                if (
+                    row[1:] == attributes and existing_relations == set(document.related_ids)
+                ):
+                    return False
             if row:
                 doc_id = row[0]
                 self.connection.execute(
                     """UPDATE documents SET record_type=%s,title=%s,body=%s,published_at=%s,language=%s,
                     metadata_json=%s,content_hash=%s,ingested_at=%s WHERE id=%s""",
-                    (document.record_type, document.title, document.body, document.published_at,
-                     document.language, encoded, content_hash, utc_now(), doc_id),
+                    (*encoded_values, content_hash, utc_now(), doc_id),
                 )
             else:
                 doc_id = self.connection.execute(
-                    """INSERT INTO documents(external_id,source,record_type,title,body,published_at,version,
+                    """INSERT INTO documents(source,external_id,version,record_type,title,body,published_at,
                     language,metadata_json,content_hash,ingested_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    RETURNING id""",
-                    (document.external_id, document.source, document.record_type, document.title, document.body,
-                     document.published_at, document.version, document.language, encoded, content_hash, utc_now()),
+                    RETURNING id""", (*identity, *encoded_values, content_hash, utc_now()),
                 ).fetchone()[0]
             self.connection.execute("DELETE FROM relations WHERE from_id=%s", (doc_id,))
-            self.connection.executemany(
-                "INSERT INTO relations(from_id,to_external_id,relation_type) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
-                [(doc_id, related, "related") for related in document.related_ids],
-            )
+            with self.connection.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO relations(from_id,to_external_id,relation_type) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING",
+                    [(doc_id, related, "related") for related in document.related_ids],
+                )
         return True
 
     def record_dead_letter(self, stream: str, line_number: int, raw: str, error: str,
@@ -109,8 +127,10 @@ class PostgresCatalog:
             self.connection.execute(
                 """INSERT INTO dead_letters(stream,line_number,file_fingerprint,raw_payload,error,created_at)
                 VALUES(%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (stream, file_fingerprint, line_number) DO NOTHING""",
-                (stream, line_number, file_fingerprint, raw[:1_000_000], error[:2_000], utc_now()),
+                ON CONFLICT (stream, file_fingerprint, line_number, md5(raw_payload))
+                WHERE file_fingerprint <> '' DO NOTHING""",
+                (stream, line_number, file_fingerprint, raw.replace("\x00", "\\u0000")[:1_000_000],
+                 error.replace("\x00", "\\u0000")[:2_000], utc_now()),
             )
 
     def checkpoint(self, stream: str) -> int:

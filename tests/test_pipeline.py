@@ -44,6 +44,38 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(json.loads(results[0]["document"]["metadata_json"])["jurisdiction"], "GB")
             catalog.close()
 
+    def test_updates_refresh_fts_and_metadata_relationships(self):
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = Catalog(Path(directory) / "catalog.sqlite")
+            catalog.upsert(Document(external_id="A", source="s", record_type="paper",
+                                    title="Velocity index", body="Evidence", metadata={"stage": 1},
+                                    related_ids=["old"]))
+            self.assertTrue(catalog.upsert(Document(external_id="A", source="s", record_type="paper",
+                                                   title="Radiant index", body="Evidence", metadata={"stage": 2},
+                                                   related_ids=["new"])))
+            self.assertEqual(catalog.search_lexical("velocity", 10), [])
+            self.assertEqual(catalog.search_lexical("radiant", 10)[0]["external_id"], "A")
+            row = list(catalog.all_documents())[0]
+            self.assertEqual(json.loads(row["metadata_json"]), {"stage": 2})
+            self.assertEqual(catalog.connection.execute("SELECT to_external_id FROM relations").fetchone()[0], "new")
+            catalog.close()
+
+    def test_unrelated_and_punctuation_queries_return_no_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = Catalog(Path(directory) / "catalog.sqlite")
+            catalog.upsert(Document(external_id="A", source="s", record_type="paper",
+                                    title="Velocity index", body="Evidence"))
+            self.assertEqual(hybrid_search(catalog, "meteorology"), [])
+            self.assertEqual(hybrid_search(catalog, "?!"), [])
+            catalog.close()
+
+    def test_crlf_reader_preserves_offsets(self):
+        from solve_ip_fabric.s3_worker import iter_jsonl_bytes
+        import io
+        data = b"first\r\n\r\nsecond\r\nthird"
+        self.assertEqual(list(iter_jsonl_bytes(io.BytesIO(data), start_offset=50, chunk_size=6)),
+                         [(57, b"first"), (59, b""), (67, b"second"), (72, b"third")])
+
 
     def test_api_health_and_search(self):
         with tempfile.TemporaryDirectory() as directory:

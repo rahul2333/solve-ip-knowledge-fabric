@@ -12,6 +12,7 @@ dependencies = []
 [project.scripts]
 ip-fabric = "solve_ip_fabric.cli:main"
 ip-fabric-prod = "solve_ip_fabric.production:main"
+ip-fabric-sqs = "solve_ip_fabric.sqs_worker:main"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

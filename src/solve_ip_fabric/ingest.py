@@ -3,13 +3,17 @@ from __future__ import annotations
 import json
 import hashlib
 from pathlib import Path
-from typing import Iterator
+from typing import Any
 
 from .models import Document
 from .storage import Catalog
 
 
-def ingest_jsonl(catalog: Catalog, path: str | Path, stream: str | None = None) -> dict[str, int]:
+def reject_nonfinite(value: str):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def ingest_jsonl(catalog: Catalog, path: str | Path, stream: str | None = None) -> dict[str, Any]:
     path = Path(path)
     stream = stream or str(path.resolve())
     fingerprint = file_fingerprint(path)
@@ -23,25 +27,28 @@ def ingest_jsonl(catalog: Catalog, path: str | Path, stream: str | None = None) 
     start_line = catalog.checkpoint(checkpoint_stream)
     inserted = updated = skipped = invalid = 0
     try:
-        with path.open("r", encoding="utf-8") as handle:
+        with path.open("rb") as handle:
             for line_number, raw in enumerate(handle, start=1):
                 if line_number <= start_line:
                     continue
-                raw = raw.rstrip("\n")
-                if not raw.strip():
+                raw_bytes = raw.rstrip(b"\r\n")
+                if not raw_bytes.strip():
                     catalog.save_checkpoint(checkpoint_stream, line_number)
                     catalog.progress_file(stream, fingerprint, line_number, 0)
                     continue
                 try:
-                    document = Document.from_payload(json.loads(raw))
-                    changed = catalog.upsert(document)
-                    if changed:
+                    raw_text = raw_bytes.decode("utf-8")
+                    document = Document.from_payload(json.loads(raw_text, parse_constant=reject_nonfinite))
+                except (ValueError, json.JSONDecodeError, TypeError, RecursionError) as exc:
+                    invalid += 1
+                    catalog.record_dead_letter(
+                        stream, line_number, raw_bytes.decode("utf-8", errors="backslashreplace"), str(exc), fingerprint
+                    )
+                else:
+                    if catalog.upsert(document):
                         inserted += 1
                     else:
                         skipped += 1
-                except (ValueError, json.JSONDecodeError, TypeError) as exc:
-                    invalid += 1
-                    catalog.record_dead_letter(stream, line_number, raw, str(exc), fingerprint)
                 catalog.save_checkpoint(checkpoint_stream, line_number)
                 catalog.progress_file(stream, fingerprint, line_number, 1)
         catalog.complete_file(stream, fingerprint, catalog.checkpoint(checkpoint_stream))

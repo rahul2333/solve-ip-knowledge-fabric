@@ -27,7 +27,7 @@ def consume_once(catalog: Any, sqs_client: Any, s3_client: Any, queue_url: str,
             events = S3FileEvent.from_s3_notifications(json.loads(message["Body"]))
             for event in events:
                 result = process_s3_jsonl(catalog, event, s3_client=s3_client)
-                if result["status"] not in ("SUCCEEDED", "SKIPPED"):
+                if result["status"] != "SUCCEEDED" and result.get("file_status") != "SUCCEEDED":
                     raise RuntimeError("object still leased by another worker")
             sqs_client.delete_message(QueueUrl=queue_url, ReceiptHandle=message["ReceiptHandle"])
         except Exception as exc:

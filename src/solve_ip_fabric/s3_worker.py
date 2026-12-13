@@ -98,7 +98,8 @@ def process_s3_jsonl(catalog: Any, event: S3FileEvent, lease_seconds: int = 900,
     claim = catalog.claim_file(event.stream, event.fingerprint, lease_seconds)
     if claim is None:
         existing = catalog.register_file(event.stream, event.fingerprint)
-        return {"status": "SKIPPED", "stream": event.stream, "fingerprint": event.fingerprint}
+        return {"status": "SKIPPED", "stream": event.stream, "fingerprint": event.fingerprint,
+                "file_status": existing["status"]}
     offset = int(claim["checkpoint_offset"])
     previous_records = int(claim.get("records_processed", 0))
     processed = invalid = 0
@@ -127,6 +128,7 @@ def process_s3_jsonl(catalog: Any, event: S3FileEvent, lease_seconds: int = 900,
             raw = raw_bytes.decode("utf-8", errors="backslashreplace")
             if not raw.strip():
                 catalog.progress_file(event.stream, event.fingerprint, next_offset, 0)
+                offset = next_offset
                 continue
             try:
                 catalog.upsert(Document.from_payload(json.loads(raw_bytes.decode("utf-8"), parse_constant=reject_nonfinite)))
